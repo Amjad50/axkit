@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
-use axum::http::{HeaderValue, Method, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -26,7 +26,7 @@ type Check = Box<dyn Fn() -> BoxFuture<Result<(), String>> + Send + Sync>;
 
 /// Builds the OpenAPI document from every `#[get]`/`#[post]`/... route in the binary.
 pub fn openapi(title: &str, version: &str) -> serde_json::Value {
-    collect(title, version).1
+    collect(title, version, TIMEOUT).1
 }
 
 /// serde always writes every field of a response (as `null` when empty), but utoipa marks
@@ -88,10 +88,10 @@ fn require_response_fields(spec: &mut serde_json::Value) {
     }
 }
 
-fn collect(title: &str, version: &str) -> (Router, serde_json::Value) {
+fn collect(title: &str, version: &str, timeout: Duration) -> (Router, serde_json::Value) {
     let mut routes = OpenApiRouter::with_openapi(OpenApi::new(Info::new(title, version), Paths::new()));
     for route in inventory::iter::<Route> {
-        routes = (route.register)(routes);
+        routes = (route.register)(routes, timeout);
     }
     let (router, openapi) = routes.split_for_parts();
     let mut spec = serde_json::to_value(openapi).expect("OpenAPI serializes");
@@ -99,6 +99,7 @@ fn collect(title: &str, version: &str) -> (Router, serde_json::Value) {
     (router, spec)
 }
 
+/// How long a handler may take to answer, unless `Server::timeout` or the route says otherwise.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long shutdown waits for open connections and for tasks.
 const DRAIN: Duration = Duration::from_secs(10);
@@ -112,6 +113,7 @@ pub struct Server {
     title: String,
     version: String,
     body_limit: usize,
+    timeout: Duration,
     extra: Router,
     layers: Vec<Box<dyn FnOnce(Router) -> Router + Send>>,
     tasks: Vec<(String, Task)>,
@@ -125,6 +127,7 @@ impl Server {
             title: title.into(),
             version: version.into(),
             body_limit: 2 * 1024 * 1024,
+            timeout: TIMEOUT,
             extra: Router::new(),
             layers: Vec::new(),
             tasks: Vec::new(),
@@ -141,6 +144,14 @@ impl Server {
 
     pub fn body_limit(mut self, bytes: usize) -> Self {
         self.body_limit = bytes;
+        self
+    }
+
+    /// How long a handler may take to answer (30 seconds by default). Sending the answer is not
+    /// limited, so downloads may take longer. A route sets its own limit with `timeout = seconds`
+    /// or `timeout = none`.
+    pub fn timeout(mut self, limit: Duration) -> Self {
+        self.timeout = limit;
         self
     }
 
@@ -178,13 +189,15 @@ impl Server {
     }
 
     fn build(self) -> (Router, Vec<(String, Task)>, CancellationToken) {
-        let (api, spec) = collect(&self.title, &self.version);
+        let (api, spec) = collect(&self.title, &self.version, self.timeout);
         let spec = spec.to_string();
         let docs = Html(DOCS.replace("{title}", &self.title));
         let checks = std::sync::Arc::new(self.checks);
-        let mut router = api
+        let api = api
             .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")))
-            .layer(middleware::from_fn(same_origin))
+            .layer(middleware::from_fn(same_origin));
+        // API routes carry their own time limit, so it is added to all the others only.
+        let mut router = Router::new()
             .route("/api/openapi.json", get(move || async move { ([(header::CONTENT_TYPE, "application/json")], spec) }))
             .route("/api/docs", get(move || async move { docs }))
             .route("/healthz", get(|| async { "ok" }))
@@ -195,14 +208,16 @@ impl Server {
                     async move {
                         for (name, check) in checks.iter() {
                             if let Err(e) = check().await {
-                                return ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("{name}: {e}")).into_response();
+                                return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, format!("{name}: {e}")).into_response();
                             }
                         }
                         "ready".into_response()
                     }
                 }),
             )
-            .merge(self.extra);
+            .merge(self.extra)
+            .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, self.timeout))
+            .merge(api);
         for layer in self.layers {
             router = layer(router);
         }
@@ -210,7 +225,6 @@ impl Server {
             .layer(axum::Extension(self.shutdown.clone()))
             .layer(DefaultBodyLimit::max(self.body_limit))
             .layer(CompressionLayer::new())
-            .layer(TimeoutLayer::with_status_code(axum::http::StatusCode::REQUEST_TIMEOUT, TIMEOUT))
             .layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
                 let route = req.extensions().get::<MatchedPath>().map(|p| p.as_str());
                 let name = route.map_or_else(|| req.method().to_string(), |r| format!("{} {r}", req.method()));

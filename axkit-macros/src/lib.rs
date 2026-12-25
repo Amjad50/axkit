@@ -10,6 +10,8 @@
 //! Security is the exception: it is resolved by the compiler through `axkit::Security`.
 //! For handlers returning `impl IntoResponse`, name the success body with `ok = Type`.
 //! `body_limit = bytes` raises (or lowers) the server's request body limit for this route only.
+//! `timeout = seconds` does the same for its time limit; `timeout = none` is for uploads: they may
+//! take as long as they need while bytes keep arriving.
 //! Anything else can be passed through: `#[post("/x", responses(...), request_body = ...)]`.
 
 use proc_macro::TokenStream;
@@ -23,6 +25,7 @@ struct Args {
     path: LitStr,
     ok: Option<Type>,
     body_limit: Option<syn::Expr>,
+    timeout: Option<syn::Expr>,
     passthrough: Vec<Meta>,
 }
 
@@ -31,6 +34,7 @@ impl Parse for Args {
         let path: LitStr = input.parse()?;
         let mut ok = None;
         let mut body_limit = None;
+        let mut timeout = None;
         let mut passthrough = Vec::new();
         if input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -38,11 +42,12 @@ impl Parse for Args {
                 match meta {
                     Meta::NameValue(nv) if nv.path.is_ident("ok") => ok = Some(syn::parse2(nv.value.to_token_stream())?),
                     Meta::NameValue(nv) if nv.path.is_ident("body_limit") => body_limit = Some(nv.value),
+                    Meta::NameValue(nv) if nv.path.is_ident("timeout") => timeout = Some(nv.value),
                     other => passthrough.push(other),
                 }
             }
         }
-        Ok(Self { path, ok, body_limit, passthrough })
+        Ok(Self { path, ok, body_limit, timeout, passthrough })
     }
 }
 
@@ -123,13 +128,18 @@ fn expand(method: &str, args: Args, item: ItemFn) -> syn::Result<Tokens> {
         Some(limit) => quote!(::core::option::Option::Some(#limit)),
         None => quote!(::core::option::Option::None),
     };
+    let timeout = match &args.timeout {
+        None => quote!(::core::option::Option::Some(timeout)),
+        Some(syn::Expr::Path(p)) if p.path.is_ident("none") => quote!(::core::option::Option::None),
+        Some(seconds) => quote!(::core::option::Option::Some(::core::time::Duration::from_secs(#seconds))),
+    };
     Ok(quote! {
         #[::axkit::utoipa::path(#method_ident, path = #lit, #(#attrs),*)]
         #item
 
         ::axkit::inventory::submit! {
             ::axkit::Route {
-                register: |router| {
+                register: |router, timeout| {
                     use ::axkit::__private::{Secured as _, Unsecured as _};
                     let mut security = ::std::vec::Vec::new();
                     #(security.extend((&::axkit::__private::Probe::<#types>(::core::marker::PhantomData)).security());)*
@@ -138,7 +148,7 @@ fn expand(method: &str, args: Args, item: ItemFn) -> syn::Result<Tokens> {
                         use ::axkit::{axum, utoipa};
                         ::axkit::utoipa_axum::routes!(#ident)
                     };
-                    ::axkit::__private::register(router, route, security, #body_limit)
+                    ::axkit::__private::register(router, route, security, #body_limit, #timeout, timeout)
                 },
             }
         }
@@ -259,6 +269,14 @@ mod tests {
             "async fn sign_in(Form(c): Form<Credentials>) -> ApiResult<Json<Done>> { todo!() }",
         );
         assert!(out.contains("content = Credentials") && out.contains("application/x-www-form-urlencoded"), "{out}");
+    }
+
+    #[test]
+    fn timeout_is_the_servers_a_number_of_seconds_or_none() {
+        let limit = |args| expand_str("post", args, "async fn upload(body: Body) -> StatusCode { todo!() }");
+        assert!(limit(r#""/api/x""#).contains("Option :: Some (timeout) , timeout)"));
+        assert!(limit(r#""/api/x", timeout = 120"#).contains("Option :: Some (:: core :: time :: Duration :: from_secs (120)) , timeout)"));
+        assert!(limit(r#""/api/x", timeout = none"#).contains("Option :: None , timeout)"));
     }
 
     #[test]

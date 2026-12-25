@@ -1,5 +1,8 @@
 use std::marker::PhantomData;
+use std::time::Duration;
 
+use axum::http::StatusCode;
+use tower_http::timeout::{RequestBodyTimeoutLayer, TimeoutLayer};
 use utoipa::openapi::security::{SecurityRequirement, SecurityScheme};
 use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouter};
 
@@ -55,7 +58,8 @@ pub trait Unsecured {
 impl<T> Unsecured for &Probe<T> {}
 
 /// Mounts one macro-generated route, records the security its arguments require and
-/// applies its own body limit, if any.
+/// applies its own body limit, if any, and its time limit. Without a time limit the request may
+/// take as long as it needs, but a client that sends nothing for `idle` is cut off.
 /// An explicit `security(...)` on the route attribute wins.
 #[doc(hidden)]
 pub fn register(
@@ -63,6 +67,8 @@ pub fn register(
     (schemas, mut paths, method): UtoipaMethodRouter,
     security: Vec<Found>,
     body_limit: Option<usize>,
+    timeout: Option<Duration>,
+    idle: Duration,
 ) -> OpenApiRouter {
     if !security.is_empty() {
         let components = router.get_openapi_mut().components.get_or_insert_with(Default::default);
@@ -81,6 +87,10 @@ pub fn register(
     let method = match body_limit {
         Some(bytes) => method.layer(axum::extract::DefaultBodyLimit::max(bytes)),
         None => method,
+    };
+    let method = match timeout {
+        Some(limit) => method.layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, limit)),
+        None => method.layer(RequestBodyTimeoutLayer::new(idle)),
     };
     router.routes((schemas, paths, method))
 }

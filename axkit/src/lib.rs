@@ -42,7 +42,8 @@ pub mod __private {
 /// One route registered by `#[get]`/`#[post]`/...; collected with `inventory`.
 #[doc(hidden)]
 pub struct Route {
-    pub register: fn(utoipa_axum::router::OpenApiRouter) -> utoipa_axum::router::OpenApiRouter,
+    /// Mounts the route; the duration is the server's time limit, used unless the route has its own.
+    pub register: fn(utoipa_axum::router::OpenApiRouter, std::time::Duration) -> utoipa_axum::router::OpenApiRouter,
 }
 inventory::collect!(Route);
 

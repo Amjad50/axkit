@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axkit::{ApiError, ApiResult, State, get};
 use axum::Json;
 use axum::body::Body;
@@ -33,6 +35,22 @@ async fn upload(body: String) -> String {
     body
 }
 
+/// Waits for the whole body, however slowly it arrives.
+#[axkit::post("/api/slow/default")]
+async fn slow_default(body: String) -> String {
+    body
+}
+
+#[axkit::post("/api/slow/longer", timeout = 60)]
+async fn slow_longer(body: String) -> String {
+    body
+}
+
+#[axkit::post("/api/slow/upload", timeout = none)]
+async fn slow_upload(body: String) -> String {
+    body
+}
+
 #[get("/api/private")]
 async fn private(_: User) -> StatusCode {
     StatusCode::NO_CONTENT
@@ -40,6 +58,15 @@ async fn private(_: User) -> StatusCode {
 
 async fn post(router: &axum::Router, uri: &str, body: &str) -> StatusCode {
     router.clone().oneshot(Request::post(uri).body(Body::from(body.to_string())).unwrap()).await.unwrap().status()
+}
+
+/// A body of `pieces` single letters, with a pause before each.
+async fn post_slowly(router: &axum::Router, uri: &str, pieces: usize, pause: Duration) -> StatusCode {
+    let body = futures_util::stream::unfold(0, move |sent| async move {
+        tokio::time::sleep(pause).await;
+        (sent < pieces).then_some((Ok::<_, std::io::Error>("x"), sent + 1))
+    });
+    router.clone().oneshot(Request::post(uri).body(Body::from_stream(body)).unwrap()).await.unwrap().status()
 }
 
 async fn call(router: &axum::Router, uri: &str, auth: bool) -> (StatusCode, String) {
@@ -68,4 +95,20 @@ async fn routes_state_security_and_openapi() {
     assert_eq!(spec["paths"]["/api/private"]["get"]["security"][0]["bearer"], serde_json::json!([]));
     assert!(spec["paths"]["/api/greet/{name}"]["get"].get("security").is_none());
     assert_eq!(spec["components"]["securitySchemes"]["bearer"]["scheme"], "bearer");
+}
+
+#[tokio::test(start_paused = true)]
+async fn time_limits() {
+    let seconds = Duration::from_secs;
+    let router = axkit::Server::new("Test", "1").state("hi").into_router();
+    // 40 seconds in total, a piece every 10 seconds.
+    assert_eq!(post_slowly(&router, "/api/slow/default", 4, seconds(10)).await, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(post_slowly(&router, "/api/slow/longer", 4, seconds(10)).await, StatusCode::OK);
+    // Without a limit an hour is fine, but not a client that sends nothing for 30 seconds.
+    assert_eq!(post_slowly(&router, "/api/slow/upload", 360, seconds(10)).await, StatusCode::OK);
+    assert_eq!(post_slowly(&router, "/api/slow/upload", 2, seconds(31)).await, StatusCode::BAD_REQUEST);
+
+    let router = axkit::Server::new("Test", "1").state("hi").timeout(seconds(5)).into_router();
+    assert_eq!(post_slowly(&router, "/api/slow/default", 1, seconds(6)).await, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(post_slowly(&router, "/api/slow/longer", 1, seconds(6)).await, StatusCode::OK);
 }

@@ -31,7 +31,8 @@ utoipa = { version = "6", features = ["axum_extras"] }
 utoipa-axum = "0.3"
 
 [dev-dependencies]
-tokio = { version = "1.53.3", features = ["rt-multi-thread"] }
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [features]

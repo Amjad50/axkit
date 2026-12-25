@@ -79,8 +79,8 @@ binary is mounted automatically, so there is no router to keep in sync.
 | `/healthz`          | always `ok`                                                          |
 | `/readyz`           | runs every `.ready(...)` check, 503 with the failing check's name otherwise |
 
-These defaults apply to every request: a 2 MiB body limit (`.body_limit(bytes)`), a 30 s timeout,
-gzip, a `Cache-Control: private, no-store` header on API routes, and a same-origin check on unsafe
+These defaults apply to every request: a 2 MiB body limit (`.body_limit(bytes)`), 30 s for the
+handler to answer (`.timeout(duration)`; sending the answer may take longer), gzip, a `Cache-Control: private, no-store` header on API routes, and a same-origin check on unsafe
 methods (CSRF defence: if a browser sends an `Origin`, it must match `Host`).
 
 ## Route macros
@@ -97,6 +97,8 @@ The macro reads the handler signature and writes `#[utoipa::path]` for you:
 - Tag: the first path segment after `/api` (and `/admin`), so `/api/admin/users/{id}` → `users`.
 - `body_limit = bytes` sets this route's request body limit (e.g. an upload route above the
   2 MiB server default).
+- `timeout = seconds` sets this route's time limit. `timeout = none` is for uploads: they may take
+  as long as they need, but a client that sends nothing for the server's time limit is cut off.
 - Anything else is passed through to utoipa and overrides inference:
   `#[get("/api/file/{id}", responses((status = 200, content_type = "image/png")))]`.
 
