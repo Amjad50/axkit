@@ -7,7 +7,7 @@ easy for people and coding agents to use correctly.
 
 ```toml
 [dependencies]
-axkit = { git = "https://github.com/Amjad50/axkit" }
+axkit = "0.2"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -131,7 +131,8 @@ keep their status and message, and everything else is logged and becomes a gener
 internals never reach clients.
 
 Every other error of an API route gets the same body: an argument axum refuses before your handler
-runs, a time limit, a bare status code, a panic. So clients can rely on the document.
+runs, a time limit, a bare status code, a panic. So clients can rely on the document. Only an error
+body of another type, such as an HTML page, stays as it is.
 
 ## Authentication
 

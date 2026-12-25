@@ -10,4 +10,5 @@ jobs:
           components: clippy
       - run: cargo test --workspace --all-features
       - run: cargo clippy --workspace --all-features -- -D warnings
+      - run: cargo check -p axkit --no-default-features
       - run: cargo fmt --all --check

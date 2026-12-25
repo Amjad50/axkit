@@ -11,7 +11,7 @@ categories = ["web-programming::http-server"]
 description = "A small layer over axum: auto-registered routes, OpenAPI, config, telemetry, tasks."
 
 [dependencies]
-axkit-macros = { version = "0.1.0", path = "../axkit-macros" }
+axkit-macros = { version = "0.2.0", path = "../axkit-macros" }
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "http2", "json", "matched-path", "multipart", "query", "tokio"] }
 axum-extra = { version = "0.12.5", default-features = false, features = ["form", "query"] }
 config = { version = "0.15", default-features = false }
