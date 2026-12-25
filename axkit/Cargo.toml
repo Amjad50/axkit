@@ -20,6 +20,7 @@ inventory = "0.3.25"
 opentelemetry = { version = "0.33.1", optional = true }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "trace", "metrics"], optional = true }
 opentelemetry_sdk = { version = "0.33.1", optional = true }
+scalar_api_reference = { version = "0.2.41", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.53.3", features = ["macros", "net", "rt", "signal", "time"] }
@@ -38,5 +39,7 @@ tokio = { version = "1.53.3", features = ["io-util", "rt-multi-thread", "test-ut
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [features]
-default = []
+default = ["docs"]
+# The page at /api/docs. It adds about 5 MB to the program.
+docs = ["dep:scalar_api_reference"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry", "dep:opentelemetry-otlp"]

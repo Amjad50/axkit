@@ -324,3 +324,14 @@ async fn every_error_has_the_described_body() {
     assert_eq!(send(&router, broken("page")).await, (StatusCode::GONE, "<p>gone</p>".into()));
     assert_eq!(send(&router, broken("not")).await, (StatusCode::NO_CONTENT, "".into()));
 }
+
+#[cfg(feature = "docs")]
+#[tokio::test]
+async fn the_docs_page_comes_from_this_program() {
+    let router = Server::new("Test", "1").into_router();
+    let (status, page) = call(&router, "/api/docs", false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains(r#"<script src="/api/docs/scalar.js">"#) && !page.contains("https://"), "{page}");
+    let (status, script) = call(&router, "/api/docs/scalar.js", false).await;
+    assert!(status == StatusCode::OK && script.contains("createApiReference"));
+}

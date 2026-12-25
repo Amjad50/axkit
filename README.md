@@ -75,9 +75,12 @@ binary is mounted automatically, so there is no router to keep in sync.
 | ------------------- | -------------------------------------------------------------------- |
 | your routes         | auto-registered, each request span named `METHOD /route/{param}`    |
 | `/api/openapi.json` | OpenAPI 3.1 document of every route                                  |
-| `/api/docs`         | interactive API reference ([Scalar](https://scalar.com), from its CDN) |
+| `/api/docs`         | interactive API reference ([Scalar](https://scalar.com)), built in      |
 | `/healthz`          | always `ok`                                                          |
 | `/readyz`           | runs every `.ready(...)` check, 503 with the failing check's name otherwise |
+
+The page at `/api/docs` loads nothing from other servers. It adds about 5 MB to the program; leave it
+out with `default-features = false`.
 
 HTTP/1.1 and HTTP/2 are both served, without TLS: put a reverse proxy in front for HTTPS. These
 defaults apply to every request:

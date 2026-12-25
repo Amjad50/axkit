@@ -7,7 +7,7 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
 use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Version, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -205,7 +205,6 @@ impl Server {
     fn build(self) -> (Router, Vec<(String, Task)>, CancellationToken) {
         let (api, spec) = collect(&self.title, &self.version, self.timeout);
         let spec = spec.to_string();
-        let docs = Html(DOCS.replace("{title}", &self.title));
         let checks = std::sync::Arc::new(self.checks);
         let api = api
             .layer(CatchPanicLayer::custom(panicked))
@@ -215,7 +214,6 @@ impl Server {
         // API routes carry their own time limit, so it is added to all the others only.
         let mut router = Router::new()
             .route("/api/openapi.json", get(move || async move { ([(header::CONTENT_TYPE, "application/json")], spec) }))
-            .route("/api/docs", get(move || async move { docs }))
             .route("/healthz", get(|| async { "ok" }))
             .route(
                 "/readyz",
@@ -234,6 +232,10 @@ impl Server {
             .merge(self.extra)
             .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, self.timeout))
             .merge(api);
+        #[cfg(feature = "docs")]
+        {
+            router = router.merge(docs(&self.title));
+        }
         for layer in self.layers {
             router = layer(router);
         }
@@ -360,9 +362,23 @@ async fn same_origin(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-/// Scalar's API reference, loaded from its CDN by the viewing browser.
-const DOCS: &str = r#"<!doctype html>
-<html><head><meta charset="utf-8"><title>{title} API</title>
-<meta name="viewport" content="width=device-width, initial-scale=1"></head>
-<body><script id="api-reference" data-url="/api/openapi.json"></script>
-<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1"></script></body></html>"#;
+/// Scalar's API reference. The page, its script and its settings all come from this program: the
+/// browser that opens it contacts no other server.
+#[cfg(feature = "docs")]
+fn docs(title: &str) -> Router {
+    let settings = serde_json::json!({
+        "url": "/api/openapi.json",
+        "metaData": { "title": format!("{title} API") },
+        "withDefaultFonts": false,
+        "showDeveloperTools": "never",
+        "telemetry": false,
+        "agent": { "disabled": true },
+        "mcp": { "disabled": true },
+    });
+    let page = scalar_api_reference::scalar_html(&settings, Some("/api/docs/scalar.js"));
+    let headers = [(header::CONTENT_TYPE, "text/javascript"), (header::CACHE_CONTROL, "public, max-age=86400")];
+    Router::new().route("/api/docs", get(move || async move { axum::response::Html(page) })).route(
+        "/api/docs/scalar.js",
+        get(move || async move { (headers, scalar_api_reference::get_asset("scalar.js").unwrap_or_default()) }),
+    )
+}
