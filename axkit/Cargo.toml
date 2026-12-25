@@ -32,7 +32,7 @@ utoipa-axum = "0.3"
 
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false }
-tokio = { version = "1.53.3", features = ["rt-multi-thread", "test-util"] }
+tokio = { version = "1.53.3", features = ["io-util", "rt-multi-thread", "test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [features]

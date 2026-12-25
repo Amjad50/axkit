@@ -79,9 +79,14 @@ binary is mounted automatically, so there is no router to keep in sync.
 | `/healthz`          | always `ok`                                                          |
 | `/readyz`           | runs every `.ready(...)` check, 503 with the failing check's name otherwise |
 
-These defaults apply to every request: a 2 MiB body limit (`.body_limit(bytes)`), 30 s for the
-handler to answer (`.timeout(duration)`; sending the answer may take longer), gzip, a `Cache-Control: private, no-store` header on API routes, and a same-origin check on unsafe
-methods (CSRF defence: if a browser sends an `Origin`, it must match `Host`).
+These defaults apply to every request:
+
+- a 2 MiB body limit (`.body_limit(bytes)`);
+- 30 s for the handler to answer (`.timeout(duration)`); sending the answer may take longer;
+- gzip for text, but not for media, archives or any response with a `Content-Disposition` header;
+- `Cache-Control: private, no-store` on API routes;
+- a same-origin check on unsafe methods (CSRF defence: if a browser sends an `Origin`, it must
+  match `Host`).
 
 ## Route macros
 
@@ -165,10 +170,12 @@ server.task("worker", |stop: axkit::CancellationToken| async move {
 })
 ```
 
-A task must return when its token is cancelled. If any task returns an error, the whole server shuts
-down. On Ctrl-C or SIGTERM the server stops accepting connections, cancels the token and waits up to
-10 s for open connections and tasks. Handlers can take `Extension<CancellationToken>` to end
-long-lived responses (server-sent events, streams) at that point.
+A task must return when its token is cancelled. When any task ends, with or without an error, the
+whole server shuts down. On Ctrl-C or SIGTERM the server stops accepting connections, cancels the
+token and gives open connections and tasks 10 s together to finish (`.shutdown_timeout(duration)`;
+Docker needs a longer `stop_grace_period` then). Handlers can take `Extension<CancellationToken>` to
+save the position of an upload, or to end a long-lived response (server-sent events, streams), at
+that point.
 
 ## Logs and telemetry
 

@@ -9,7 +9,9 @@ use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Version
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use tokio::net::TcpListener;
 use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, Predicate};
@@ -102,19 +104,20 @@ fn collect(title: &str, version: &str, timeout: Duration) -> (Router, serde_json
 
 /// How long a handler may take to answer, unless `Server::timeout` or the route says otherwise.
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// How long shutdown waits for open connections and for tasks.
-const DRAIN: Duration = Duration::from_secs(10);
+/// How long shutdown waits, unless `Server::shutdown_timeout` says otherwise.
+const SHUTDOWN: Duration = Duration::from_secs(10);
 
 /// HTTP server with auto-registered routes, OpenAPI, docs, health checks and background tasks.
 ///
-/// Handlers can take `Extension<CancellationToken>`, cancelled when shutdown begins.
-/// Long-lived responses (server-sent events, streams) must end then; shutdown waits for open
-/// connections for at most 10 seconds.
+/// Handlers can take `Extension<CancellationToken>`, cancelled when shutdown begins. Long uploads
+/// should save their position then, and long-lived responses (server-sent events, streams) should
+/// end; `shutdown_timeout` is how long they have.
 pub struct Server {
     title: String,
     version: String,
     body_limit: usize,
     timeout: Duration,
+    shutdown_timeout: Duration,
     extra: Router,
     layers: Vec<Box<dyn FnOnce(Router) -> Router + Send>>,
     tasks: Vec<(String, Task)>,
@@ -129,6 +132,7 @@ impl Server {
             version: version.into(),
             body_limit: 2 * 1024 * 1024,
             timeout: TIMEOUT,
+            shutdown_timeout: SHUTDOWN,
             extra: Router::new(),
             layers: Vec::new(),
             tasks: Vec::new(),
@@ -153,6 +157,14 @@ impl Server {
     /// or `timeout = none`.
     pub fn timeout(mut self, limit: Duration) -> Self {
         self.timeout = limit;
+        self
+    }
+
+    /// How long open connections and tasks together have to finish after a shutdown begins
+    /// (10 seconds by default). Docker kills a container after 10 seconds unless its
+    /// `stop_grace_period` is longer.
+    pub fn shutdown_timeout(mut self, limit: Duration) -> Self {
+        self.shutdown_timeout = limit;
         self
     }
 
@@ -235,39 +247,44 @@ impl Server {
         (router, self.tasks, self.shutdown)
     }
 
-    /// Binds `addr` and serves until Ctrl-C/SIGTERM or until a task fails, then drains in-flight work.
+    /// Binds `addr` and serves until Ctrl-C/SIGTERM or until a task ends, then lets work in
+    /// progress finish.
     pub async fn serve(self, addr: SocketAddr) -> Result<(), String> {
-        let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
-        tracing::info!(addr = %listener.local_addr().unwrap_or(addr), "{} listening", self.title);
+        let listener = TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
+        self.serve_on(listener).await
+    }
+
+    /// Like `serve`, on a listener you opened yourself (a random port in tests, for example).
+    pub async fn serve_on(self, listener: TcpListener) -> Result<(), String> {
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        tracing::info!(%addr, "{} listening", self.title);
+        let limit = self.shutdown_timeout;
         let (router, tasks, token) = self.build();
         let mut set = JoinSet::new();
         for (name, task) in tasks {
             let token = token.clone();
             set.spawn(async move {
-                let result = task(token.clone()).await;
+                // Stops the server when the task ends, even by a panic.
+                let _stop = token.clone().drop_guard();
+                let result = task(token).await;
                 if let Err(e) = &result {
                     tracing::error!(task = %name, error = %e, "task failed; shutting down");
                 }
-                token.cancel();
                 result.map_err(|e| format!("{name}: {e}"))
             });
         }
-        let stop = token.clone();
-        let server = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move {
-            tokio::select! { _ = shutdown_signal() => {}, _ = stop.cancelled() => {} }
-            stop.cancel();
-        });
-        let served = tokio::select! {
-            served = server.into_future() => served.map_err(|e| e.to_string()),
-            _ = async { token.cancelled().await; tokio::time::sleep(DRAIN).await } => {
-                tracing::warn!("connections still open after {DRAIN:?}; closing them");
-                Ok(())
-            }
-        };
-        token.cancel();
-        let mut failure = served.err();
-        while let Ok(Some(joined)) = tokio::time::timeout(DRAIN, set.join_next()).await {
-            if let Ok(Err(e)) = joined {
+        let server = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(token.clone().cancelled_owned());
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(server.into_future()));
+        tokio::select! { _ = shutdown_signal() => token.cancel(), _ = token.cancelled() => {} }
+
+        let deadline = Instant::now() + limit;
+        if timeout_at(deadline, server).await.is_err() {
+            tracing::warn!("connections still open after {limit:?}; closing them");
+        }
+        let mut failure = None;
+        while let Ok(Some(joined)) = timeout_at(deadline, set.join_next()).await {
+            if let Err(e) = joined.unwrap_or_else(|e| Err(e.to_string())) {
                 failure.get_or_insert(e);
             }
         }

@@ -1,11 +1,15 @@
 use std::time::Duration;
 
-use axkit::{ApiError, ApiResult, State, get};
+use axkit::{ApiError, ApiResult, CancellationToken, Server, State, get};
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{FromRequestParts, Path};
+use axum::extract::{Extension, FromRequestParts, Path};
 use axum::http::request::Parts;
 use axum::http::{Request, StatusCode};
+use futures_util::StreamExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Instant, sleep};
 use tower::ServiceExt;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 
@@ -51,6 +55,18 @@ async fn slow_upload(body: String) -> String {
     body
 }
 
+/// Counts what arrives. When the server stops, it takes a moment to save the count.
+#[axkit::post("/api/slow/saved", timeout = none)]
+async fn slow_saved(Extension(stop): Extension<CancellationToken>, body: Body) -> String {
+    let mut body = body.into_data_stream();
+    let mut count = 0;
+    while let Some(Some(Ok(piece))) = stop.run_until_cancelled(body.next()).await {
+        count += piece.len();
+    }
+    sleep(Duration::from_millis(300)).await;
+    format!("saved {count}")
+}
+
 #[get("/api/private")]
 async fn private(_: User) -> StatusCode {
     StatusCode::NO_CONTENT
@@ -63,7 +79,7 @@ async fn post(router: &axum::Router, uri: &str, body: &str) -> StatusCode {
 /// A body of `pieces` single letters, with a pause before each.
 async fn post_slowly(router: &axum::Router, uri: &str, pieces: usize, pause: Duration) -> StatusCode {
     let body = futures_util::stream::unfold(0, move |sent| async move {
-        tokio::time::sleep(pause).await;
+        sleep(pause).await;
         (sent < pieces).then_some((Ok::<_, std::io::Error>("x"), sent + 1))
     });
     router.clone().oneshot(Request::post(uri).body(Body::from_stream(body)).unwrap()).await.unwrap().status()
@@ -82,7 +98,7 @@ async fn call(router: &axum::Router, uri: &str, auth: bool) -> (StatusCode, Stri
 
 #[tokio::test]
 async fn routes_state_security_and_openapi() {
-    let router = axkit::Server::new("Test", "1").state("hi").into_router();
+    let router = Server::new("Test", "1").state("hi").into_router();
     assert_eq!(call(&router, "/api/greet/ana", false).await, (StatusCode::OK, "\"hi ana\"".into()));
     assert_eq!(call(&router, "/api/private", false).await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(call(&router, "/api/private", true).await.0, StatusCode::NO_CONTENT);
@@ -100,7 +116,7 @@ async fn routes_state_security_and_openapi() {
 #[tokio::test(start_paused = true)]
 async fn time_limits() {
     let seconds = Duration::from_secs;
-    let router = axkit::Server::new("Test", "1").state("hi").into_router();
+    let router = Server::new("Test", "1").state("hi").into_router();
     // 40 seconds in total, a piece every 10 seconds.
     assert_eq!(post_slowly(&router, "/api/slow/default", 4, seconds(10)).await, StatusCode::REQUEST_TIMEOUT);
     assert_eq!(post_slowly(&router, "/api/slow/longer", 4, seconds(10)).await, StatusCode::OK);
@@ -108,7 +124,7 @@ async fn time_limits() {
     assert_eq!(post_slowly(&router, "/api/slow/upload", 360, seconds(10)).await, StatusCode::OK);
     assert_eq!(post_slowly(&router, "/api/slow/upload", 2, seconds(31)).await, StatusCode::BAD_REQUEST);
 
-    let router = axkit::Server::new("Test", "1").state("hi").timeout(seconds(5)).into_router();
+    let router = Server::new("Test", "1").state("hi").timeout(seconds(5)).into_router();
     assert_eq!(post_slowly(&router, "/api/slow/default", 1, seconds(6)).await, StatusCode::REQUEST_TIMEOUT);
     assert_eq!(post_slowly(&router, "/api/slow/longer", 1, seconds(6)).await, StatusCode::OK);
 }
@@ -117,7 +133,7 @@ async fn time_limits() {
 async fn only_text_is_compressed() {
     let file = |kind: &'static str| axum::routing::get(move || async move { ([("content-type", kind)], "x".repeat(1000)) });
     let download = [("content-type", "text/plain"), ("content-disposition", "attachment; filename=\"a.txt\"")];
-    let router = axkit::Server::new("Test", "1").router(
+    let router = Server::new("Test", "1").router(
         axum::Router::new()
             .route("/json", file("application/json"))
             .route("/page", file("text/html; charset=utf-8"))
@@ -150,4 +166,49 @@ async fn only_text_is_compressed() {
         assert_eq!(headers.contains_key("content-encoding"), compressed, "{uri}");
         assert_eq!(headers.contains_key("content-length"), !compressed, "{uri}");
     }
+}
+
+async fn ends_after(time: Duration) -> Result<(), String> {
+    sleep(time).await;
+    Ok(())
+}
+
+/// Runs the server on a free port and starts an upload that never ends.
+async fn with_open_upload(server: Server) -> (tokio::task::JoinHandle<Result<(), String>>, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    client.write_all(b"POST /api/slow/saved HTTP/1.1\r\nhost: x\r\ncontent-length: 1000\r\n\r\nabc").await.unwrap();
+    (tokio::spawn(server.serve_on(listener)), client)
+}
+
+#[tokio::test]
+async fn shutdown_lets_an_upload_save_its_position() {
+    let server = Server::new("Test", "1").state("hi").task("stop", |_| ends_after(Duration::from_millis(100)));
+    let (server, mut client) = with_open_upload(server).await;
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200") && answer.ends_with("saved 3"), "{answer}");
+    assert_eq!(server.await.unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn shutdown_has_one_time_limit_and_reports_a_failed_task() {
+    let server = Server::new("Test", "1")
+        .state("hi")
+        .shutdown_timeout(Duration::from_millis(100))
+        .task("broken", |_| async { Err::<(), _>("no disk") })
+        .task("stuck", |_| ends_after(Duration::from_secs(60)));
+    let started = Instant::now();
+    let (server, _client) = with_open_upload(server).await;
+    assert_eq!(server.await.unwrap(), Err("broken: no disk".into()));
+    assert!(started.elapsed() < Duration::from_millis(250), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_task_that_panics_stops_the_server() {
+    let server = Server::new("Test", "1").state("hi").shutdown_timeout(Duration::from_millis(100));
+    let server = server.task("broken", |_| async { if true { panic!("boom") } else { Ok::<_, String>(()) } });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let failure = server.serve_on(listener).await.unwrap_err();
+    assert!(failure.contains("boom"), "{failure}");
 }
