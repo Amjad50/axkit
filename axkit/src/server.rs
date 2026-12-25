@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, Predicate};
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -207,6 +208,8 @@ impl Server {
         let docs = Html(DOCS.replace("{title}", &self.title));
         let checks = std::sync::Arc::new(self.checks);
         let api = api
+            .layer(CatchPanicLayer::custom(panicked))
+            .layer(middleware::map_response(describe_error))
             .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")))
             .layer(middleware::from_fn(same_origin));
         // API routes carry their own time limit, so it is added to all the others only.
@@ -311,6 +314,32 @@ fn is_text(_: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions) -> bo
     let kind = kind.split(';').next().unwrap_or("").trim_end();
     let text = kind.starts_with("text/") || ["json", "xml", "javascript"].iter().any(|end| kind.ends_with(end));
     text && !headers.contains_key(header::CONTENT_DISPOSITION)
+}
+
+/// A handler that panics answers like one that fails, instead of dropping the connection.
+fn panicked(cause: Box<dyn std::any::Any + Send>) -> Response {
+    let text = cause.downcast_ref::<String>().map(String::as_str).or_else(|| cause.downcast_ref::<&str>().copied());
+    ApiError::internal(format!("handler panicked: {}", text.unwrap_or("?"))).into_response()
+}
+
+/// Gives every error of an API route the body that the OpenAPI document promises. axum refuses a
+/// malformed argument with plain text, and time limits, panics and bare status codes have no body.
+async fn describe_error(response: Response) -> Response {
+    let status = response.status();
+    let kind = response.headers().get(header::CONTENT_TYPE).map_or(&b""[..], |v| v.as_bytes());
+    if !(status.is_client_error() || status.is_server_error()) || !(kind.is_empty() || kind.starts_with(b"text/plain")) {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let text = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
+    let error = match String::from_utf8_lossy(&text) {
+        text if status == StatusCode::INTERNAL_SERVER_ERROR => ApiError::internal(text),
+        text if text.is_empty() => ApiError::new(status, status.canonical_reason().unwrap_or("Request failed")),
+        text => ApiError::new(status, text),
+    };
+    parts.headers.remove(header::CONTENT_TYPE);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    (parts, axum::Json(error)).into_response()
 }
 
 /// Unsafe methods must come from the same origin as the Host they target (CSRF defence).

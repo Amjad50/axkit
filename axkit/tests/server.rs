@@ -6,6 +6,7 @@ use axum::body::Body;
 use axum::extract::{Extension, FromRequestParts, Path};
 use axum::http::request::Parts;
 use axum::http::{Request, StatusCode, Version};
+use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
@@ -88,6 +89,27 @@ async fn slow_saved(Extension(stop): Extension<CancellationToken>, body: Body) -
     }
     sleep(Duration::from_millis(300)).await;
     format!("saved {count}")
+}
+
+#[derive(Deserialize, ToSchema)]
+struct Size {
+    bytes: u32,
+}
+
+#[axkit::post("/api/size")]
+async fn size(Json(size): Json<Size>) -> String {
+    size.bytes.to_string()
+}
+
+#[get("/api/broken/{how}")]
+async fn broken(Path(how): Path<String>, never_added: Option<Extension<u8>>) -> Result<StatusCode, Response> {
+    match how.as_str() {
+        "panic" => panic!("secret"),
+        "text" => Err((StatusCode::INTERNAL_SERVER_ERROR, "secret").into_response()),
+        "status" => Err(StatusCode::NOT_FOUND.into_response()),
+        "page" => Err((StatusCode::GONE, axum::response::Html("<p>gone</p>")).into_response()),
+        _ => Ok(never_added.map_or(StatusCode::NO_CONTENT, |_| StatusCode::OK)),
+    }
 }
 
 #[get("/api/private")]
@@ -271,4 +293,34 @@ async fn lists_in_addresses_and_forms() {
     let tag = &spec["paths"]["/api/list"]["get"]["parameters"][0];
     assert_eq!((&tag["name"], &tag["schema"]["type"], &tag["required"]), (&"tag".into(), &"array".into(), &false.into()));
     assert!(tag.get("style").is_none() && tag.get("explode").is_none());
+}
+
+#[tokio::test]
+async fn every_error_has_the_described_body() {
+    let router = Server::new("Test", "1").state("hi").body_limit(100).into_router();
+    let size = |body: String| Request::post("/api/size").header("content-type", "application/json").body(Body::from(body)).unwrap();
+    let broken = |how| Request::get(format!("/api/broken/{how}")).body(Body::empty()).unwrap();
+    let hidden = "Something went wrong. Please try again.";
+    for (request, status, message) in [
+        (size(r#"{"bytes":"x"}"#.into()), 422, "Failed to deserialize the JSON body into the target type: bytes: invalid type"),
+        (size("{".into()), 400, "Failed to parse the request body as JSON"),
+        (size("1".repeat(101)), 413, "Failed to buffer the request body: length limit exceeded"),
+        (Request::post("/api/size").body(Body::from("{}")).unwrap(), 415, "Expected request with `Content-Type: application/json`"),
+        (Request::get("/api/size").body(Body::empty()).unwrap(), 405, "Method Not Allowed"),
+        (Request::get("/api/list?page=x").body(Body::empty()).unwrap(), 400, "Failed to deserialize query string"),
+        (broken("status"), 404, "Not Found"),
+        (broken("panic"), 500, hidden),
+        (broken("text"), 500, hidden),
+    ] {
+        let uri = request.uri().clone();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{uri}");
+        assert_eq!(response.headers()["content-type"], "application/json", "{uri}");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body["message"].as_str().unwrap().starts_with(message), "{uri}: {body}");
+    }
+    // Other bodies, and everything that is not an error, stay as they are.
+    assert_eq!(send(&router, broken("page")).await, (StatusCode::GONE, "<p>gone</p>".into()));
+    assert_eq!(send(&router, broken("not")).await, (StatusCode::NO_CONTENT, "".into()));
 }

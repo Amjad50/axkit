@@ -24,7 +24,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.53.3", features = ["macros", "net", "rt", "signal", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-tower-http = { version = "0.7", features = ["trace", "compression-gzip", "limit", "timeout", "set-header"] }
+tower-http = { version = "0.7", features = ["trace", "catch-panic", "compression-gzip", "limit", "timeout", "set-header"] }
 tracing = "0.1.44"
 tracing-opentelemetry = { version = "0.34.0", optional = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }

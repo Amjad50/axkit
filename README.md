@@ -127,6 +127,9 @@ need. `T` must be `Clone`, so wrap shared data in `Arc`.
 keep their status and message, and everything else is logged and becomes a generic 500, so
 internals never reach clients.
 
+Every other error of an API route gets the same body: an argument axum refuses before your handler
+runs, a time limit, a bare status code, a panic. So clients can rely on the document.
+
 ## Authentication
 
 Enforce authentication in an axum extractor, then implement `axkit::Security` for it. Every route
