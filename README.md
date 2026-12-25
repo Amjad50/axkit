@@ -86,6 +86,7 @@ HTTP/1.1 and HTTP/2 are both served, without TLS: put a reverse proxy in front f
 defaults apply to every request:
 
 - a 2 MiB body limit (`.body_limit(bytes)`);
+- 10,000 open connections (`.max_connections(number)`), and 150 s for a client that asks nothing;
 - 30 s for the handler to answer (`.timeout(duration)`); sending the answer may take longer;
 - gzip for text, but not for media, archives or any response with a `Content-Disposition` header;
 - `Cache-Control: private, no-store` on API routes;

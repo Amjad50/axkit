@@ -262,6 +262,32 @@ async fn a_task_that_panics_stops_the_server() {
     assert!(failure.contains("boom"), "{failure}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn silent_connections_are_closed_and_cannot_block_others() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::new("test", "0").state("hello").max_connections(3).serve_on(listener);
+    let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(server));
+    let start = Instant::now();
+    // Nothing at all, half a request, and the start of an HTTP/2 connection.
+    let mut silent = vec![];
+    for text in ["", "GET /healthz HT", "PRI * HTTP"] {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(text.as_bytes()).await.unwrap();
+        silent.push(stream);
+    }
+    let mut next = TcpStream::connect(addr).await.unwrap();
+    next.write_all(b"GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n").await.unwrap();
+    let mut answer = [0; 15];
+    next.read_exact(&mut answer).await.unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 200 OK");
+    let waited = start.elapsed();
+    assert!(waited > Duration::from_secs(120) && waited < Duration::from_secs(200), "{waited:?}");
+    for mut stream in silent {
+        stream.read_to_end(&mut vec![]).await.ok();
+    }
+}
+
 #[tokio::test]
 async fn http2_with_the_same_origin_check() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

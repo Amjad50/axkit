@@ -1,18 +1,25 @@
-use std::future::{Future, IntoFuture};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, MatchedPath, Request};
 use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Version, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder;
+use hyper_util::server::graceful::GracefulShutdown;
+use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep, timeout_at};
 use tokio_util::sync::CancellationToken;
+use tower::Layer;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, Predicate};
@@ -108,6 +115,11 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long shutdown waits, unless `Server::shutdown_timeout` says otherwise.
 const SHUTDOWN: Duration = Duration::from_secs(10);
 
+/// How long a connection may stay open without a complete request, also between two requests. Longer
+/// than proxies keep an unused connection (Caddy: 2 minutes), so a proxy never sends a request into
+/// one that is just closing.
+const QUIET: Duration = Duration::from_secs(150);
+
 /// HTTP server with auto-registered routes, OpenAPI, docs, health checks and background tasks.
 ///
 /// Handlers can take `Extension<CancellationToken>`, cancelled when shutdown begins. Long uploads
@@ -119,6 +131,7 @@ pub struct Server {
     body_limit: usize,
     timeout: Duration,
     shutdown_timeout: Duration,
+    max_connections: usize,
     extra: Router,
     layers: Vec<Box<dyn FnOnce(Router) -> Router + Send>>,
     tasks: Vec<(String, Task)>,
@@ -136,6 +149,7 @@ impl Server {
             body_limit: 2 * 1024 * 1024,
             timeout: TIMEOUT,
             shutdown_timeout: SHUTDOWN,
+            max_connections: 10_000,
             extra: Router::new(),
             layers: Vec::new(),
             tasks: Vec::new(),
@@ -170,6 +184,14 @@ impl Server {
     /// `stop_grace_period` is longer.
     pub fn shutdown_timeout(mut self, limit: Duration) -> Self {
         self.shutdown_timeout = limit;
+        self
+    }
+
+    /// How many connections may be open at once (10,000 by default). Others wait until one closes.
+    /// Each needs an open file, so keep it well below what the system allows (`ulimit -n`), or the
+    /// rest of the program cannot open files any more.
+    pub fn max_connections(mut self, limit: usize) -> Self {
+        self.max_connections = limit;
         self
     }
 
@@ -276,7 +298,7 @@ impl Server {
     pub async fn serve_on(self, listener: TcpListener) -> Result<(), String> {
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         tracing::info!(%addr, "{} listening", self.title);
-        let limit = self.shutdown_timeout;
+        let (limit, max_connections) = (self.shutdown_timeout, self.max_connections);
         let (router, tasks, token) = self.build();
         let mut set = JoinSet::new();
         for (name, task) in tasks {
@@ -291,9 +313,8 @@ impl Server {
                 result.map_err(|e| format!("{name}: {e}"))
             });
         }
-        let server = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(token.clone().cancelled_owned());
-        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(server.into_future()));
+        let server = accept(listener, router, max_connections, token.clone());
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(server));
         tokio::select! { _ = shutdown_signal() => token.cancel(), _ = token.cancelled() => {} }
 
         let deadline = Instant::now() + limit;
@@ -308,6 +329,45 @@ impl Server {
         }
         failure.map_or(Ok(()), Err)
     }
+}
+
+/// Like `axum::serve`, but with limits: clients that open connections and stay silent would
+/// otherwise use up all files the system lets this program open.
+async fn accept(listener: TcpListener, router: Router, max_connections: usize, stop: CancellationToken) {
+    let mut http = Builder::new(TokioExecutor::new());
+    http.http1().timer(TokioTimer::new()).header_read_timeout(QUIET);
+    // Asks clients that are silent whether they are still there.
+    http.http2().timer(TokioTimer::new()).keep_alive_interval(QUIET).enable_connect_protocol();
+    let connections = GracefulShutdown::new();
+    let places = Arc::new(Semaphore::new(max_connections));
+    loop {
+        let next = async {
+            let place = places.clone().acquire_owned().await;
+            (place, listener.accept().await)
+        };
+        let (place, accepted) = tokio::select! { next = next => next, _ = stop.cancelled() => break };
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                // Usually the client is gone again, or the system allows no more open files.
+                tracing::warn!(%error, "cannot accept a connection");
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        stream.set_nodelay(true).ok(); // send small answers at once
+        let service = TowerToHyperService::new(axum::Extension(ConnectInfo(peer)).layer(router.clone()));
+        let connection = http.serve_connection_with_upgrades(TokioIo::new(stream), service).into_owned();
+        let connection = connections.watch(connection);
+        tokio::spawn(async move {
+            let _place = place;
+            if let Err(error) = connection.await {
+                tracing::trace!(error, "a connection broke");
+            }
+        });
+    }
+    drop(listener);
+    connections.shutdown().await;
 }
 
 async fn shutdown_signal() {
