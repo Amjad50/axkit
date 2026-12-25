@@ -5,8 +5,10 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Extension, FromRequestParts, Path};
 use axum::http::request::Parts;
-use axum::http::{Request, StatusCode};
+use axum::http::{Request, StatusCode, Version};
 use futures_util::StreamExt;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, sleep};
@@ -211,4 +213,20 @@ async fn a_task_that_panics_stops_the_server() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let failure = server.serve_on(listener).await.unwrap_err();
     assert!(failure.contains("boom"), "{failure}");
+}
+
+#[tokio::test]
+async fn http2_with_the_same_origin_check() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap();
+    tokio::spawn(Server::new("Test", "1").state("hi").serve_on(listener));
+    for http2 in [true, false] {
+        let client = Client::builder(TokioExecutor::new()).http2_only(http2).build_http::<Body>();
+        for (origin, status) in [(host.to_string(), StatusCode::OK), ("evil.example".into(), StatusCode::FORBIDDEN)] {
+            let request = Request::post(format!("http://{host}/api/slow/default")).header("origin", format!("http://{origin}"));
+            let response = client.request(request.body(Body::from("x")).unwrap()).await.unwrap();
+            assert_eq!(response.version(), if http2 { Version::HTTP_2 } else { Version::HTTP_11 });
+            assert_eq!(response.status(), status, "http2: {http2}, origin: {origin}");
+        }
+    }
 }

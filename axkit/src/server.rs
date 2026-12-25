@@ -318,7 +318,9 @@ fn is_text(_: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions) -> bo
 async fn same_origin(req: Request, next: Next) -> Response {
     if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
         let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
-        let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+        // HTTP/2 names the host in the address instead of in a `Host` header.
+        let host = req.uri().authority().map(|a| a.as_str());
+        let host = host.or_else(|| req.headers().get(header::HOST).and_then(|v| v.to_str().ok()));
         if let Some(origin) = origin {
             let origin_host = origin.split("://").nth(1).unwrap_or("");
             if host != Some(origin_host) {

@@ -79,7 +79,8 @@ binary is mounted automatically, so there is no router to keep in sync.
 | `/healthz`          | always `ok`                                                          |
 | `/readyz`           | runs every `.ready(...)` check, 503 with the failing check's name otherwise |
 
-These defaults apply to every request:
+HTTP/1.1 and HTTP/2 are both served, without TLS: put a reverse proxy in front for HTTPS. These
+defaults apply to every request:
 
 - a 2 MiB body limit (`.body_limit(bytes)`);
 - 30 s for the handler to answer (`.timeout(duration)`); sending the answer may take longer;
