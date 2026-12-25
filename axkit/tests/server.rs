@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use axkit::{ApiError, ApiResult, CancellationToken, Server, State, get};
+use axkit::{ApiError, ApiResult, CancellationToken, Server, State, get, prelude};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Extension, FromRequestParts, Path};
@@ -9,11 +9,13 @@ use axum::http::{Request, StatusCode, Version};
 use futures_util::StreamExt;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, sleep};
 use tower::ServiceExt;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{IntoParams, ToSchema};
 
 struct User;
 
@@ -39,6 +41,25 @@ async fn greet(State(prefix): State<&'static str>, Path(name): Path<String>) -> 
 #[axkit::post("/api/upload", body_limit = 8)]
 async fn upload(body: String) -> String {
     body
+}
+
+#[derive(Debug, Deserialize, IntoParams, ToSchema)]
+#[into_params(parameter_in = Query)]
+struct Filter {
+    /// Only files with one of these tags.
+    #[serde(default)]
+    tag: Vec<String>,
+    page: Option<u32>,
+}
+
+#[get("/api/list")]
+async fn list(prelude::Query(filter): prelude::Query<Filter>) -> String {
+    format!("{:?} {:?}", filter.tag, filter.page)
+}
+
+#[axkit::post("/api/list")]
+async fn list_form(prelude::Form(filter): prelude::Form<Filter>) -> String {
+    format!("{:?} {:?}", filter.tag, filter.page)
 }
 
 /// Waits for the whole body, however slowly it arrives.
@@ -92,7 +113,11 @@ async fn call(router: &axum::Router, uri: &str, auth: bool) -> (StatusCode, Stri
     if auth {
         request = request.header("authorization", "Bearer x");
     }
-    let response = router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+    send(router, request.body(Body::empty()).unwrap()).await
+}
+
+async fn send(router: &axum::Router, request: Request<Body>) -> (StatusCode, String) {
+    let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     (status, String::from_utf8(body.to_vec()).unwrap())
@@ -229,4 +254,21 @@ async fn http2_with_the_same_origin_check() {
             assert_eq!(response.status(), status, "http2: {http2}, origin: {origin}");
         }
     }
+}
+
+#[tokio::test]
+async fn lists_in_addresses_and_forms() {
+    let router = Server::new("Test", "1").state("hi").into_router();
+    for (query, expected) in [("", "[] None"), ("tag=a", "[\"a\"] None"), ("tag=a&page=2&tag=b%20c", "[\"a\", \"b c\"] Some(2)")] {
+        assert_eq!(call(&router, &format!("/api/list?{query}"), false).await, (StatusCode::OK, expected.into()));
+        let form = Request::post("/api/list").header("content-type", "application/x-www-form-urlencoded").body(Body::from(query));
+        assert_eq!(send(&router, form.unwrap()).await, (StatusCode::OK, expected.into()));
+    }
+    assert_eq!(call(&router, "/api/list?page=x", false).await.0, StatusCode::BAD_REQUEST);
+
+    // The document describes the same: repeated names, and nothing required.
+    let spec = axkit::openapi("Test", "1");
+    let tag = &spec["paths"]["/api/list"]["get"]["parameters"][0];
+    assert_eq!((&tag["name"], &tag["schema"]["type"], &tag["required"]), (&"tag".into(), &"array".into(), &false.into()));
+    assert!(tag.get("style").is_none() && tag.get("explode").is_none());
 }

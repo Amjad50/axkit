@@ -94,7 +94,8 @@ defaults apply to every request:
 The macro reads the handler signature and writes `#[utoipa::path]` for you:
 
 - `Path<T>`, `Query<T>` → parameters. Scalars are named after the `{segments}` of the path; a
-  struct must derive `IntoParams`.
+  struct must derive `IntoParams`. A list is a `Vec<T>` field with `#[serde(default)]`, sent as
+  `?tag=a&tag=b`.
 - `Json<T>` → JSON request body, `Form<T>` → url-encoded body, `Multipart` → multipart body.
 - Return `Json<T>` / `ApiResult<Json<T>>` → 200 with `T`. `StatusCode` → 204 (return
   `StatusCode::NO_CONTENT`). `()` and anything else (`impl IntoResponse`, `Response`) → 200

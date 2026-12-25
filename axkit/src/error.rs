@@ -77,6 +77,8 @@ fn rejection(error: &dyn std::any::Any) -> Option<ApiError> {
         axum::extract::rejection::FormRejection,
         axum::extract::rejection::QueryRejection,
         axum::extract::rejection::PathRejection,
+        axum_extra::extract::FormRejection,
+        axum_extra::extract::QueryRejection,
         axum::extract::multipart::MultipartRejection,
         axum::extract::multipart::MultipartError
     );
