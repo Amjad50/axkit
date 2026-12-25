@@ -112,3 +112,42 @@ async fn time_limits() {
     assert_eq!(post_slowly(&router, "/api/slow/default", 1, seconds(6)).await, StatusCode::REQUEST_TIMEOUT);
     assert_eq!(post_slowly(&router, "/api/slow/longer", 1, seconds(6)).await, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn only_text_is_compressed() {
+    let file = |kind: &'static str| axum::routing::get(move || async move { ([("content-type", kind)], "x".repeat(1000)) });
+    let download = [("content-type", "text/plain"), ("content-disposition", "attachment; filename=\"a.txt\"")];
+    let router = axkit::Server::new("Test", "1").router(
+        axum::Router::new()
+            .route("/json", file("application/json"))
+            .route("/page", file("text/html; charset=utf-8"))
+            .route("/drawing", file("image/svg+xml"))
+            .route("/script", file("text/javascript"))
+            .route("/video", file("video/mp4"))
+            .route("/photo", file("image/jpeg"))
+            .route("/zip", file("application/zip"))
+            .route("/word", file("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+            .route("/unknown", file("application/octet-stream"))
+            .route("/events", file("text/event-stream"))
+            .route("/download", axum::routing::get(move || async move { (download, "x".repeat(1000)) })),
+    );
+    let router = router.into_router();
+    for (uri, compressed) in [
+        ("/json", true),
+        ("/page", true),
+        ("/drawing", true),
+        ("/script", true),
+        ("/video", false),
+        ("/photo", false),
+        ("/zip", false),
+        ("/word", false),
+        ("/unknown", false),
+        ("/events", false),
+        ("/download", false),
+    ] {
+        let request = Request::get(uri).header("accept-encoding", "gzip").body(Body::empty()).unwrap();
+        let headers = router.clone().oneshot(request).await.unwrap().headers().clone();
+        assert_eq!(headers.contains_key("content-encoding"), compressed, "{uri}");
+        assert_eq!(headers.contains_key("content-length"), !compressed, "{uri}");
+    }
+}
