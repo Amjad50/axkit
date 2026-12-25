@@ -124,6 +124,8 @@ pub struct Server {
     tasks: Vec<(String, Task)>,
     checks: Vec<(String, Check)>,
     shutdown: CancellationToken,
+    #[cfg(feature = "check")]
+    check_responses: bool,
 }
 
 impl Server {
@@ -139,6 +141,8 @@ impl Server {
             tasks: Vec::new(),
             checks: Vec::new(),
             shutdown: CancellationToken::new(),
+            #[cfg(feature = "check")]
+            check_responses: false,
         }
     }
 
@@ -197,6 +201,14 @@ impl Server {
         self
     }
 
+    /// For tests: panics when an answer of an API route is not what the OpenAPI document says. It
+    /// looks at the status, the type of the body, missing fields and fields nobody described.
+    #[cfg(feature = "check")]
+    pub fn check_responses(mut self) -> Self {
+        self.check_responses = true;
+        self
+    }
+
     /// The fully assembled router, without serving it (used by tests).
     pub fn into_router(self) -> Router {
         self.build().0
@@ -204,11 +216,12 @@ impl Server {
 
     fn build(self) -> (Router, Vec<(String, Task)>, CancellationToken) {
         let (api, spec) = collect(&self.title, &self.version, self.timeout);
-        let spec = spec.to_string();
         let checks = std::sync::Arc::new(self.checks);
+        let api = api.layer(CatchPanicLayer::custom(panicked)).layer(middleware::map_response(describe_error));
+        #[cfg(feature = "check")]
+        let api = if self.check_responses { crate::check::layer(api, &spec) } else { api };
+        let spec = spec.to_string();
         let api = api
-            .layer(CatchPanicLayer::custom(panicked))
-            .layer(middleware::map_response(describe_error))
             .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")))
             .layer(middleware::from_fn(same_origin));
         // API routes carry their own time limit, so it is added to all the others only.

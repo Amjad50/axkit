@@ -321,6 +321,7 @@ async fn every_error_has_the_described_body() {
         assert!(body["message"].as_str().unwrap().starts_with(message), "{uri}: {body}");
     }
     // Other bodies, and everything that is not an error, stay as they are.
+    assert_eq!(call(&router, "/nowhere", false).await, (StatusCode::NOT_FOUND, "".into()));
     assert_eq!(send(&router, broken("page")).await, (StatusCode::GONE, "<p>gone</p>".into()));
     assert_eq!(send(&router, broken("not")).await, (StatusCode::NO_CONTENT, "".into()));
 }
@@ -334,4 +335,14 @@ async fn the_docs_page_comes_from_this_program() {
     assert!(page.contains(r#"<script src="/api/docs/scalar.js">"#) && !page.contains("https://"), "{page}");
     let (status, script) = call(&router, "/api/docs/scalar.js", false).await;
     assert!(status == StatusCode::OK && script.contains("createApiReference"));
+}
+
+#[tokio::test]
+async fn a_dropped_server_stops_listening() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = Server::new("Test", "1").state("hi").serve_on(listener);
+    assert!(tokio::time::timeout(Duration::from_millis(100), serving).await.is_err());
+    sleep(Duration::from_millis(50)).await;
+    assert!(TcpStream::connect(address).await.is_err());
 }

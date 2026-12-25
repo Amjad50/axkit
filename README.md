@@ -198,6 +198,12 @@ the returned guard alive until exit.
 drive it with `tower::ServiceExt::oneshot`. `axkit::openapi(title, version)` returns the document,
 for example to write `openapi.json` for a client generator.
 
+`Server::check_responses()`, with the `check` feature in your dev-dependencies, makes your tests
+compare every answer with the document, and panics when they differ. Switch it on in the function
+that builds the server for your tests. It is worth it: utoipa does not know every serde attribute.
+With `rename_all_fields`, for example, the document says `changed_at` while the server sends
+`changedAt`. (`#[serde(rename_all = "camelCase")]` on each variant works in both.)
+
 ## License
 
 MIT

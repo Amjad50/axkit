@@ -1,6 +1,8 @@
 //! A small layer over axum: auto-registered routes with OpenAPI, layered config,
 //! telemetry, background tasks and graceful shutdown. Plain axum keeps working inside it.
 
+#[cfg(feature = "check")]
+mod check;
 pub mod config;
 mod error;
 #[cfg(feature = "otel")]

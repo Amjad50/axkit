@@ -17,6 +17,7 @@ axum-extra = { version = "0.12.5", default-features = false, features = ["form",
 config = { version = "0.15", default-features = false }
 dotenvy = "0.15.7"
 inventory = "0.3.25"
+jsonschema = { version = "0.67", default-features = false, optional = true }
 opentelemetry = { version = "0.33.1", optional = true }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "trace", "metrics"], optional = true }
 opentelemetry_sdk = { version = "0.33.1", optional = true }
@@ -40,6 +41,12 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [features]
 default = ["docs"]
+# `Server::check_responses`, for tests.
+check = ["dep:jsonschema"]
 # The page at /api/docs. It adds about 5 MB to the program.
 docs = ["dep:scalar_api_reference"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry", "dep:opentelemetry-otlp"]
+
+[[test]]
+name = "check"
+required-features = ["check"]
