@@ -166,6 +166,21 @@ impl Server {
         self
     }
 
+    /// Something around every route, such as `axum::middleware::from_fn` or a tower layer. It sees
+    /// every answer as it is sent, with the errors already as JSON, but not compressed yet. The last
+    /// one added is the outermost.
+    ///
+    /// ```
+    /// # use axkit::{Server, axum::{extract::Request, middleware}};
+    /// Server::new("Notes", "1").layer(|routes| {
+    ///     routes.layer(middleware::map_request(|request: Request| async { request }))
+    /// });
+    /// ```
+    pub fn layer(mut self, add: impl FnOnce(Router) -> Router + Send + 'static) -> Self {
+        self.layers.push(Box::new(add));
+        self
+    }
+
     pub fn body_limit(mut self, bytes: usize) -> Self {
         self.body_limit = bytes;
         self

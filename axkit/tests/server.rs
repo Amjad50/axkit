@@ -352,6 +352,25 @@ async fn every_error_has_the_described_body() {
     assert_eq!(send(&router, broken("not")).await, (StatusCode::NO_CONTENT, "".into()));
 }
 
+#[tokio::test]
+async fn a_layer_sees_every_answer() {
+    async fn look(answer: Response) -> Response {
+        let (mut parts, body) = answer.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        parts.headers.insert("seen", body.len().into());
+        (parts, body).into_response()
+    }
+    let own = axum::Router::new().route("/own", axum::routing::get(|| async { "own" }));
+    let router = Server::new("Test", "1").state("hi").router(own).layer(|routes| routes.layer(axum::middleware::map_response(look)));
+    let router = router.into_router();
+    for uri in ["/own", "/healthz", "/api/broken/status", "/nowhere"] {
+        let response = router.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+        let seen: usize = response.headers()["seen"].to_str().unwrap().parse().unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(seen, body.len(), "{uri}");
+    }
+}
+
 #[cfg(feature = "docs")]
 #[tokio::test]
 async fn the_docs_page_comes_from_this_program() {
