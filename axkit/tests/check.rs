@@ -126,6 +126,12 @@ async fn file(Path(path): Path<String>) -> impl IntoResponse {
     ([("content-type", if path.ends_with(".png") { "image/png" } else { "video/mp4" })], "bytes")
 }
 
+/// Compressed by the handler itself, so the check cannot read it.
+#[get("/api/compressed", responses((status = 200, body = Owner)))]
+async fn compressed() -> impl IntoResponse {
+    ([("content-type", "application/json"), ("content-encoding", "gzip")], "\u{1f}bytes")
+}
+
 #[get("/api/missing")]
 async fn missing() -> ApiResult<Json<Owner>> {
     Err(ApiError::not_found("No such owner."))
@@ -148,6 +154,7 @@ async fn right_answers_pass_unchanged() {
     assert!(body.starts_with(r#"[{"name":"a","size":null"#), "{body}");
     assert_eq!(ask("GET", "/api/missing").await.unwrap().0, StatusCode::NOT_FOUND);
     assert_eq!(ask("GET", "/api/file/a/b.png").await.unwrap().1, "bytes");
+    assert_eq!(ask("GET", "/api/compressed").await.unwrap().1, "\u{1f}bytes");
     assert_eq!(ask("POST", "/api/good").await.unwrap().0, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(ask("HEAD", "/api/good").await.unwrap().0, StatusCode::OK);
     assert_eq!(ask("GET", "/healthz").await.unwrap().1, "ok");

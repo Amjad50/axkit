@@ -26,7 +26,8 @@ pub(crate) fn layer(api: Router, document: &Value) -> Router {
             let kind = parts.headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
             let kind = kind.split(';').next().unwrap_or("").trim_end();
             let mut json = None;
-            if kind.ends_with("json") {
+            // A compressed body is not JSON yet. Its status and type still count.
+            if kind.ends_with("json") && !parts.headers.contains_key(header::CONTENT_ENCODING) {
                 let bytes = to_bytes(body, usize::MAX).await.expect("the whole answer");
                 json = Some(serde_json::from_slice(&bytes).expect("valid JSON"));
                 body = Body::from(bytes);
