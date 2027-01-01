@@ -67,7 +67,8 @@ and utoipa is under `axkit::axum` and `axkit::utoipa` (for example `axkit::axum:
 [`example/`](example) is this program as a crate, built in CI.
 
 Every route marked with `#[get]`, `#[post]`, `#[put]`, `#[patch]` or `#[delete]` anywhere in the
-binary is mounted automatically, so there is no router to keep in sync.
+binary is mounted automatically, so there is no router to keep in sync. A second server in the same
+program can have just some of them: `.only(&["/api/shared/{id}"])`. Nothing else exists there.
 
 ## What you get
 

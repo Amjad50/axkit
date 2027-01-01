@@ -37,7 +37,7 @@ type Check = Box<dyn Fn() -> BoxFuture<Result<(), String>> + Send + Sync>;
 
 /// Builds the OpenAPI document from every `#[get]`/`#[post]`/... route in the binary.
 pub fn openapi(title: &str, version: &str) -> serde_json::Value {
-    collect(title, version, TIMEOUT).1
+    collect(title, version, TIMEOUT, None).1
 }
 
 /// serde always writes every field of a response (as `null` when empty), but utoipa marks
@@ -99,12 +99,18 @@ fn require_response_fields(spec: &mut serde_json::Value) {
     }
 }
 
-fn collect(title: &str, version: &str, timeout: Duration) -> (Router, serde_json::Value) {
+fn collect(title: &str, version: &str, timeout: Duration, only: Option<&[&str]>) -> (Router, serde_json::Value) {
     let mut routes = OpenApiRouter::with_openapi(OpenApi::new(Info::new(title, version), Paths::new()));
     for route in inventory::iter::<Route> {
-        routes = (route.register)(routes, timeout);
+        let alone = (route.register)(OpenApiRouter::new(), timeout).into_openapi().paths.paths;
+        if only.is_none_or(|only| alone.keys().all(|path| only.contains(&path.as_str()))) {
+            routes = (route.register)(routes, timeout);
+        }
     }
     let (router, openapi) = routes.split_for_parts();
+    for path in only.unwrap_or_default() {
+        assert!(openapi.paths.paths.contains_key(*path), "Server::only: no route has the path {path}");
+    }
     let mut spec = serde_json::to_value(openapi).expect("OpenAPI serializes");
     require_response_fields(&mut spec);
     (router, spec)
@@ -137,6 +143,7 @@ pub struct Server {
     tasks: Vec<(String, Task)>,
     checks: Vec<(String, Check)>,
     shutdown: CancellationToken,
+    only: Option<&'static [&'static str]>,
     #[cfg(feature = "check")]
     check_responses: bool,
 }
@@ -155,6 +162,7 @@ impl Server {
             tasks: Vec::new(),
             checks: Vec::new(),
             shutdown: CancellationToken::new(),
+            only: None,
             #[cfg(feature = "check")]
             check_responses: false,
         }
@@ -163,6 +171,27 @@ impl Server {
     /// Makes `axkit::State<T>` available to every route.
     pub fn state<T: Clone + Send + Sync + 'static>(mut self, value: T) -> Self {
         self.layers.push(Box::new(move |r| r.layer(axum::Extension(value))));
+        self
+    }
+
+    /// Only the routes with these paths, for a second server in the same program: a port for strangers,
+    /// for example. Nothing else is there, also no `/api/docs`, `/api/openapi.json`, `/healthz` and
+    /// `/readyz`. What `router` adds stays. The paths are written as in the macros.
+    ///
+    /// ```
+    /// # use axkit::{Server, prelude::*};
+    /// #[get("/api/shared/{id}")]
+    /// async fn shared(Path(id): Path<u32>) -> String {
+    ///     format!("number {id}")
+    /// }
+    ///
+    /// Server::new("Notes", "1").only(&["/api/shared/{id}"]).into_router();
+    /// ```
+    ///
+    /// Building the server panics if no route has one of the paths, so a typing mistake does not stay
+    /// unnoticed.
+    pub fn only(mut self, paths: &'static [&'static str]) -> Self {
+        self.only = Some(paths);
         self
     }
 
@@ -252,7 +281,7 @@ impl Server {
     }
 
     fn build(self) -> (Router, Vec<(String, Task)>, CancellationToken) {
-        let (api, spec) = collect(&self.title, &self.version, self.timeout);
+        let (api, spec) = collect(&self.title, &self.version, self.timeout, self.only);
         let checks = std::sync::Arc::new(self.checks);
         let api = api.layer(CatchPanicLayer::custom(panicked)).layer(middleware::map_response(describe_error));
         #[cfg(feature = "check")]
@@ -261,8 +290,7 @@ impl Server {
         let api = api
             .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")))
             .layer(middleware::from_fn(same_origin));
-        // API routes carry their own time limit, so it is added to all the others only.
-        let mut router = Router::new()
+        let about = Router::new()
             .route("/api/openapi.json", get(move || async move { ([(header::CONTENT_TYPE, "application/json")], spec) }))
             .route("/healthz", get(|| async { "ok" }))
             .route(
@@ -278,12 +306,13 @@ impl Server {
                         "ready".into_response()
                     }
                 }),
-            )
-            .merge(self.extra)
-            .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, self.timeout))
-            .merge(api);
+            );
+        let about = if self.only.is_none() { about } else { Router::new() };
+        // API routes carry their own time limit, so it is added to all the others only.
+        let mut router =
+            about.merge(self.extra).layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, self.timeout)).merge(api);
         #[cfg(feature = "docs")]
-        {
+        if self.only.is_none() {
             router = router.merge(docs(&self.title));
         }
         for layer in self.layers {

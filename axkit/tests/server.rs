@@ -391,3 +391,23 @@ async fn a_dropped_server_stops_listening() {
     sleep(Duration::from_millis(50)).await;
     assert!(TcpStream::connect(address).await.is_err());
 }
+
+#[tokio::test]
+async fn a_second_server_has_only_the_routes_it_names() {
+    let own = || axum::Router::new().route("/own", axum::routing::get(|| async { "own" }));
+    let all = Server::new("Test", "1").state("hi").router(own()).into_router();
+    let some = Server::new("Test", "1").state("hi").router(own()).only(&["/api/greet/{name}"]).into_router();
+    for path in ["/api/greet/sam", "/own"] {
+        assert_eq!(call(&all, path, false).await, call(&some, path, false).await, "{path}");
+    }
+    for path in ["/api/list", "/api/private", "/api/openapi.json", "/healthz", "/readyz"] {
+        assert_ne!(call(&all, path, true).await.0, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(call(&some, path, true).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "no route has the path /api/gret/{name}")]
+fn a_second_server_notices_a_typing_mistake() {
+    let _ = Server::new("Test", "1").only(&["/api/greet/{name}", "/api/gret/{name}"]).into_router();
+}
